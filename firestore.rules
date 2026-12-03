@@ -1,0 +1,86 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 1. Users Profile
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(userId);
+      allow delete: if false;
+    }
+
+    // 2. Friend Requests
+    match /friendRequests/{reqId} {
+      allow read: if isSignedIn() && (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
+      allow create: if isSignedIn() && request.resource.data.senderId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
+    }
+
+    // 3. Friends
+    match /friends/{friendId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.friendId == request.auth.uid);
+      allow create, delete: if isSignedIn() && (request.resource.data.userId == request.auth.uid || request.resource.data.friendId == request.auth.uid);
+    }
+
+    // 4. Chats & Messages (Hardened Zero-Trust)
+    match /chats/{chatId} {
+      allow read: if isSignedIn() && request.auth.uid in resource.data.memberIds;
+      allow create: if isSignedIn() 
+                    && request.auth.uid in request.resource.data.memberIds 
+                    && request.resource.data.memberIds is list 
+                    && request.resource.data.memberIds.size() == 2;
+      allow update: if isSignedIn() 
+                    && request.auth.uid in resource.data.memberIds
+                    && request.resource.data.memberIds == resource.data.memberIds; // Prevent memberIds tampering
+      allow delete: if false;
+
+      // 5. Messages (Master Gate via parent chat memberIds, anti-spoofing senderId)
+      match /messages/{messageId} {
+        allow read: if isSignedIn() && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.memberIds;
+        allow create: if isSignedIn() 
+                      && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.memberIds
+                      && request.resource.data.senderId == request.auth.uid
+                      && request.resource.data.text is string
+                      && request.resource.data.text.size() > 0
+                      && request.resource.data.text.size() <= 2048;
+        allow update, delete: if false;
+      }
+    }
+
+    // 6. Groups & Members
+    match /groups/{groupId} {
+      allow read, write: if isSignedIn();
+      match /groupMembers/{memberId} {
+        allow read, write: if isSignedIn();
+      }
+    }
+
+    // 8. Notifications
+    match /notifications/{notifId} {
+      allow read, update, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+    }
+
+    // 9. User Settings
+    match /userSettings/{settingsId} {
+      allow read, write: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+  }
+}
