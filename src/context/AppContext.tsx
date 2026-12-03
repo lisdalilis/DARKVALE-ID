@@ -4,6 +4,7 @@ import {
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   signOut,
+  deleteUser,
   onAuthStateChanged,
   type User as FirebaseUser,
 } from "firebase/auth";
@@ -23,7 +24,7 @@ import {
   deleteDoc,
 } from "firebase/firestore";
 import avatarRara from "@/assets/avatar-rara.png";
-import { type ChatFilter, type ChatItem, type NavTabId } from "@/data/mockInbox";
+import type { ChatItem, NavTabId } from "@/data/mockInbox";
 
 export interface Message {
   id: string;
@@ -57,6 +58,17 @@ export interface UserProfile {
   posts: string[];
 }
 
+export interface Story {
+  id: string;
+  userId: string;
+  userName: string;
+  userAvatar: string;
+  mediaUrl: string;
+  caption: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
 export interface AppNotification {
   id: string;
   userId: string;
@@ -74,19 +86,28 @@ interface AppContextType {
   viewedUserId: string | null;
   setViewedUserId: (id: string | null) => void;
   chats: ChatItem[];
+  groups: ChatItem[];
   messagesMap: Record<string, Message[]>;
   sendMessage: (chatId: string, text: string) => Promise<void>;
   startChatWithUser: (user: UserProfile) => Promise<void>;
+  createGroup: (name: string, avatar: string, memberIds: string[]) => Promise<void>;
+  updateGroup: (chatId: string, name: string, avatar: string) => Promise<void>;
+  deleteGroup: (chatId: string) => Promise<void>;
+  leaveGroup: (chatId: string) => Promise<void>;
   friendRequests: FriendRequest[];
   sendRequest: (targetUser: UserProfile) => Promise<void>;
   acceptRequest: (reqId: string, senderId: string) => Promise<void>;
   rejectRequest: (reqId: string) => Promise<void>;
   suggestedUsers: UserProfile[];
+  friendsList: UserProfile[];
+  stories: Story[];
+  createStory: (mediaUrl: string, caption: string) => Promise<void>;
+  deleteStory: (storyId: string) => Promise<void>;
   blockedUserIds: string[];
   blockUser: (id: string) => void;
   unblockUser: (id: string) => void;
   currentUser: UserProfile;
-  updateCurrentUser: (updates: Partial<UserProfile>) => void;
+  updateCurrentUser: (updates: Partial<UserProfile>) => Promise<void>;
   isLoggedIn: boolean;
   login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
   register: (
@@ -96,6 +117,7 @@ interface AppContextType {
     username: string,
   ) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
+  deleteAccount: () => Promise<void>;
   authLoading: boolean;
   authError: string | null;
   showSplash: boolean;
@@ -116,9 +138,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [viewedUserId, setViewedUserId] = useState<string | null>(null);
 
   const [chats, setChats] = useState<ChatItem[]>([]);
+  const [groups, setGroups] = useState<ChatItem[]>([]);
   const [messagesMap, setMessagesMap] = useState<Record<string, Message[]>>({});
   const [friendRequests, setFriendRequests] = useState<FriendRequest[]>([]);
   const [suggestedUsers, setSuggestedUsers] = useState<UserProfile[]>([]);
+  const [friendsList, setFriendsList] = useState<UserProfile[]>([]);
+  const [stories, setStories] = useState<Story[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [blockedUserIds, setBlockedUserIds] = useState<string[]>([]);
 
@@ -149,7 +174,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setIsLoggedIn(false);
       }
       setAuthLoading(false);
-      setTimeout(() => setShowSplash(false), 1500);
+      setTimeout(() => setShowSplash(false), 1200);
     });
 
     return () => {
@@ -208,11 +233,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
-  // Fetch real users from Firestore for Temukan / Discover
+  // Fetch real users from Firestore for Temukan / Discover & Friends
   useEffect(() => {
     if (!currentUser.id || currentUser.id === "me" || !isLoggedIn) return;
 
-    async function fetchUsers() {
+    async function fetchUsersAndFriends() {
       try {
         const q = query(collection(db, "users"));
         const snapshot = await getDocs(q);
@@ -235,12 +260,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         });
         setSuggestedUsers(usersList);
-      } catch (err) {
-        console.error("Error fetching users list:", err);
+      } catch (err: unknown) {
+        const errObj = err as { code?: string | number; message?: string };
+        if (errObj?.code !== 1 && !errObj?.message?.includes("CANCELLED")) {
+          console.error("Error fetching users list:", err);
+        }
       }
     }
 
-    fetchUsers();
+    fetchUsersAndFriends();
   }, [currentUser.id, isLoggedIn]);
 
   // Real-time listener for friend requests
@@ -272,7 +300,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
         setFriendRequests(reqs);
       },
-      (error) => {
+      (error: unknown) => {
+        const err = error as { code?: string | number; message?: string };
+        if (err?.code === "cancelled" || err?.message?.includes("CANCELLED") || err?.code === 1) {
+          return;
+        }
         console.warn("Friend requests listener notice:", error);
       },
     );
@@ -280,7 +312,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => unsubscribe();
   }, [currentUser.id, isLoggedIn]);
 
-  // Real-time listener for user's chats
+  // Real-time listener for user's chats and groups
   useEffect(() => {
     if (!currentUser.id || currentUser.id === "me" || !isLoggedIn) return;
 
@@ -289,34 +321,138 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       q,
       (snapshot) => {
         const liveChats: ChatItem[] = [];
+        const liveGroups: ChatItem[] = [];
+
         snapshot.forEach((docSnap) => {
           const data = docSnap.data();
-          const otherUserId =
-            (data.memberIds as string[]).find((id) => id !== currentUser.id) || "user";
-          const otherName = data.participantNames?.[otherUserId] || "Chat User";
-          const otherAvatar = data.participantAvatars?.[otherUserId] || avatarRara;
+          const isGroup = data.isGroup || false;
 
-          liveChats.push({
-            id: docSnap.id,
-            name: otherName,
-            avatar: otherAvatar,
-            isGroup: data.isGroup || false,
-            verified: true,
-            online: true,
-            lastMessage: data.lastMessage || "Mulai percakapan...",
-            time: data.updatedAt
-              ? new Date(data.updatedAt.toDate?.() || Date.now())
-                  .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-                  .replace(":", ".")
-              : "Baru saja",
-            unreadCount: 0,
-          });
+          if (isGroup) {
+            const groupItem: ChatItem = {
+              id: docSnap.id,
+              name: data.groupName || "Grup Tanpa Nama",
+              avatar: data.groupAvatar || avatarRara,
+              isGroup: true,
+              verified: true,
+              online: true,
+              lastMessage: data.lastMessage || "Mulai percakapan grup...",
+              time: data.updatedAt
+                ? new Date(data.updatedAt.toDate?.() || Date.now())
+                    .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                    .replace(":", ".")
+                : "Baru saja",
+              unreadCount: 0,
+            };
+            liveGroups.push(groupItem);
+            liveChats.push(groupItem);
+          } else {
+            const otherUserId =
+              (data.memberIds as string[]).find((id) => id !== currentUser.id) || "user";
+            const otherName = data.participantNames?.[otherUserId] || "Chat User";
+            const otherAvatar = data.participantAvatars?.[otherUserId] || avatarRara;
+
+            liveChats.push({
+              id: docSnap.id,
+              name: otherName,
+              avatar: otherAvatar,
+              isGroup: false,
+              verified: true,
+              online: true,
+              lastMessage: data.lastMessage || "Mulai percakapan...",
+              time: data.updatedAt
+                ? new Date(data.updatedAt.toDate?.() || Date.now())
+                    .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                    .replace(":", ".")
+                : "Baru saja",
+              unreadCount: 0,
+            });
+          }
         });
 
         setChats(liveChats);
+        setGroups(liveGroups);
       },
-      (error) => {
+      (error: unknown) => {
+        const err = error as { code?: string | number; message?: string };
+        if (err?.code === "cancelled" || err?.message?.includes("CANCELLED") || err?.code === 1) {
+          return;
+        }
         console.warn("Chat listener permission notice:", error);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [currentUser.id, isLoggedIn]);
+
+  // Real-time listener for stories
+  useEffect(() => {
+    if (!isLoggedIn) return;
+
+    const q = query(collection(db, "stories"));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const now = new Date();
+        const list: Story[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (new Date(data.expiresAt) > now) {
+            list.push({
+              id: docSnap.id,
+              userId: data.userId,
+              userName: data.userName,
+              userAvatar: data.userAvatar,
+              mediaUrl: data.mediaUrl,
+              caption: data.caption,
+              createdAt: data.createdAt,
+              expiresAt: data.expiresAt,
+            });
+          }
+        });
+        setStories(list);
+      },
+      (error: unknown) => {
+        const err = error as { code?: string | number; message?: string };
+        if (err?.code === "cancelled" || err?.message?.includes("CANCELLED") || err?.code === 1) {
+          return;
+        }
+        console.warn("Stories listener notice:", error);
+      },
+    );
+
+    return () => unsubscribe();
+  }, [isLoggedIn]);
+
+  // Real-time listener for notifications
+  useEffect(() => {
+    if (!currentUser.id || currentUser.id === "me" || !isLoggedIn) return;
+
+    const q = query(collection(db, "notifications"), where("userId", "==", currentUser.id));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const notifs: AppNotification[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data();
+          notifs.push({
+            id: docSnap.id,
+            userId: data.userId,
+            title: data.title,
+            body: data.body,
+            createdAt: data.createdAt?.toDate
+              ? data.createdAt.toDate().toISOString()
+              : new Date().toISOString(),
+            read: data.read || false,
+          });
+        });
+        setNotifications(notifs);
+      },
+      (error: unknown) => {
+        const err = error as { code?: string | number; message?: string };
+        if (err?.code === "cancelled" || err?.message?.includes("CANCELLED") || err?.code === 1) {
+          return;
+        }
+        console.warn("Notifications listener notice:", error);
       },
     );
 
@@ -356,7 +492,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           [selectedChatId]: liveMessages,
         }));
       },
-      (error) => {
+      (error: unknown) => {
+        const err = error as { code?: string | number; message?: string };
+        if (err?.code === "cancelled" || err?.message?.includes("CANCELLED") || err?.code === 1) {
+          return;
+        }
         console.warn("Messages listener permission notice:", error);
       },
     );
@@ -420,6 +560,76 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
+  async function createGroup(name: string, avatar: string, selectedMemberIds: string[]) {
+    if (!name.trim() || !currentUser.id || currentUser.id === "me") return;
+    const memberIds = Array.from(new Set([currentUser.id, ...selectedMemberIds]));
+
+    try {
+      const groupRef = doc(collection(db, "chats"));
+      await setDoc(groupRef, {
+        memberIds,
+        isGroup: true,
+        groupName: name.trim(),
+        groupAvatar: avatar || avatarRara,
+        adminIds: [currentUser.id],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+        lastMessage: `Grup "${name}" dibuat`,
+      });
+
+      setSelectedChatId(groupRef.id);
+      setActiveTab("beranda");
+    } catch (err) {
+      console.error("Error creating group:", err);
+    }
+  }
+
+  async function updateGroup(chatId: string, name: string, avatar: string) {
+    try {
+      const chatRef = doc(db, "chats", chatId);
+      await updateDoc(chatRef, {
+        groupName: name,
+        groupAvatar: avatar,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      console.error("Error updating group:", err);
+    }
+  }
+
+  async function deleteGroup(chatId: string) {
+    try {
+      const chatRef = doc(db, "chats", chatId);
+      await deleteDoc(chatRef);
+      if (selectedChatId === chatId) {
+        setSelectedChatId(null);
+      }
+    } catch (err) {
+      console.error("Error deleting group:", err);
+    }
+  }
+
+  async function leaveGroup(chatId: string) {
+    try {
+      const chatRef = doc(db, "chats", chatId);
+      const snap = await getDoc(chatRef);
+      if (snap.exists()) {
+        const data = snap.data();
+        const currentMembers = (data.memberIds as string[]) || [];
+        const newMembers = currentMembers.filter((id) => id !== currentUser.id);
+        await updateDoc(chatRef, {
+          memberIds: newMembers,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (selectedChatId === chatId) {
+        setSelectedChatId(null);
+      }
+    } catch (err) {
+      console.error("Error leaving group:", err);
+    }
+  }
+
   async function sendRequest(targetUser: UserProfile) {
     if (!currentUser.id || currentUser.id === "me") return;
     try {
@@ -435,7 +645,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         createdAt: serverTimestamp(),
       });
 
-      // Also create notification
       const notifRef = collection(db, "notifications");
       await addDoc(notifRef, {
         userId: targetUser.id,
@@ -456,7 +665,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const reqRef = doc(db, "friendRequests", reqId);
       await updateDoc(reqRef, { status: "accepted" });
 
-      // Create friend relation doc
       const friendDocId1 = `${currentUser.id}_${senderId}`;
       const friendRef1 = doc(db, "friends", friendDocId1);
       await setDoc(friendRef1, {
@@ -479,6 +687,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setFriendRequests((prev) => prev.filter((r) => r.id !== reqId));
     } catch (err) {
       console.error("Error rejecting request:", err);
+    }
+  }
+
+  async function createStory(mediaUrl: string, caption: string) {
+    if (!currentUser.id || currentUser.id === "me") return;
+    try {
+      const storiesRef = collection(db, "stories");
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      await addDoc(storiesRef, {
+        userId: currentUser.id,
+        userName: currentUser.name,
+        userAvatar: currentUser.avatar,
+        mediaUrl: mediaUrl || currentUser.avatar,
+        caption: caption || "",
+        createdAt: new Date().toISOString(),
+        expiresAt,
+      });
+      alert("Status / Story berhasil dibagikan!");
+    } catch (err) {
+      console.error("Error creating story:", err);
+    }
+  }
+
+  async function deleteStory(storyId: string) {
+    try {
+      await deleteDoc(doc(db, "stories", storyId));
+    } catch (err) {
+      console.error("Error deleting story:", err);
     }
   }
 
@@ -546,6 +782,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
+  async function deleteAccount() {
+    try {
+      const user = auth.currentUser;
+      if (user) {
+        await deleteDoc(doc(db, "users", user.uid));
+        await deleteUser(user);
+        setIsLoggedIn(false);
+      }
+    } catch (err) {
+      console.error("Delete account error:", err);
+      alert("Gagal menghapus akun. Silakan login ulang lalu coba lagi.");
+    }
+  }
+
   async function updateCurrentUser(updates: Partial<UserProfile>) {
     const updated = { ...currentUser, ...updates };
     setCurrentUser(updated);
@@ -584,14 +834,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         viewedUserId,
         setViewedUserId,
         chats,
+        groups,
         messagesMap,
         sendMessage,
         startChatWithUser,
+        createGroup,
+        updateGroup,
+        deleteGroup,
+        leaveGroup,
         friendRequests,
         sendRequest,
         acceptRequest,
         rejectRequest,
         suggestedUsers,
+        friendsList,
+        stories,
+        createStory,
+        deleteStory,
         blockedUserIds,
         blockUser,
         unblockUser,
@@ -601,6 +860,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         login,
         register,
         logout,
+        deleteAccount,
         authLoading,
         authError,
         showSplash,

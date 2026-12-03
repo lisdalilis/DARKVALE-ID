@@ -16,18 +16,66 @@
       },
       "required": ["uid", "username", "displayName"]
     },
+    "Chat": {
+      "title": "Chat",
+      "description": "Chat room or group entity",
+      "type": "object",
+      "properties": {
+        "memberIds": { "type": "array" },
+        "isGroup": { "type": "boolean" },
+        "groupName": { "type": "string", "maxLength": 128 },
+        "groupAvatar": { "type": "string", "maxLength": 512 },
+        "lastMessage": { "type": "string", "maxLength": 2048 }
+      },
+      "required": ["memberIds", "isGroup"]
+    },
     "Message": {
       "title": "Message",
       "description": "Chat message entity",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128 },
         "senderId": { "type": "string", "maxLength": 128 },
         "text": { "type": "string", "maxLength": 2048 },
-        "timestamp": { "type": "string", "format": "date-time" },
         "status": { "type": "string", "enum": ["sent", "delivered", "read"] }
       },
-      "required": ["id", "senderId", "text"]
+      "required": ["senderId", "text"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "User status story entity",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 128 },
+        "userAvatar": { "type": "string", "maxLength": 512 },
+        "mediaUrl": { "type": "string", "maxLength": 512 },
+        "caption": { "type": "string", "maxLength": 512 },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "expiresAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Friend request entity",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "maxLength": 128 },
+        "receiverId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] }
+      },
+      "required": ["senderId", "receiverId", "status"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User notification entity",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 128 },
+        "body": { "type": "string", "maxLength": 512 },
+        "read": { "type": "boolean" }
+      },
+      "required": ["userId", "title"]
     }
   },
   "firestore": {
@@ -35,9 +83,25 @@
       "schema": { "$ref": "#/entities/User" },
       "description": "User profile documents"
     },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/Chat" },
+      "description": "Chat rooms and groups"
+    },
     "/chats/{chatId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/Message" },
       "description": "Chat messages inside chat rooms"
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/Story" },
+      "description": "User stories"
+    },
+    "/friendRequests/{reqId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Friend requests"
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "User notifications"
     }
   }
 }

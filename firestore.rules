@@ -41,14 +41,9 @@ service cloud.firestore {
     // 4. Chats & Messages (Hardened Zero-Trust)
     match /chats/{chatId} {
       allow read: if isSignedIn() && request.auth.uid in resource.data.memberIds;
-      allow create: if isSignedIn() 
-                    && request.auth.uid in request.resource.data.memberIds 
-                    && request.resource.data.memberIds is list 
-                    && request.resource.data.memberIds.size() == 2;
-      allow update: if isSignedIn() 
-                    && request.auth.uid in resource.data.memberIds
-                    && request.resource.data.memberIds == resource.data.memberIds; // Prevent memberIds tampering
-      allow delete: if false;
+      allow create: if isSignedIn() && request.auth.uid in request.resource.data.memberIds;
+      allow update: if isSignedIn() && request.auth.uid in resource.data.memberIds;
+      allow delete: if isSignedIn() && resource.data.adminIds is list && request.auth.uid in resource.data.adminIds;
 
       // 5. Messages (Master Gate via parent chat memberIds, anti-spoofing senderId)
       match /messages/{messageId} {
@@ -63,24 +58,23 @@ service cloud.firestore {
       }
     }
 
-    // 6. Groups & Members
-    match /groups/{groupId} {
-      allow read, write: if isSignedIn();
-      match /groupMembers/{memberId} {
-        allow read, write: if isSignedIn();
-      }
+    // 6. Stories
+    match /stories/{storyId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
     }
 
-    // 8. Notifications
+    // 7. Notifications
     match /notifications/{notifId} {
       allow read, update, delete: if isSignedIn() && resource.data.userId == request.auth.uid;
       allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
     }
 
-    // 9. User Settings
+    // 8. User Settings
     match /userSettings/{settingsId} {
       allow read, write: if isSignedIn() && resource.data.userId == request.auth.uid;
-      allow create: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
     }
   }
 }
